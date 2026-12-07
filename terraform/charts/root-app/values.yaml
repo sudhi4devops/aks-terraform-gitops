@@ -1,0 +1,3 @@
+repoURL: https://github.com/sudhi4devops/k8s-argocd-gitops.git
+targetRevision: main
+environment: dev
