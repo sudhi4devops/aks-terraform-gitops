@@ -127,7 +127,7 @@ jobs:
             echo '### Azure resources'; echo '```'; cat $E/05-azure-resources.txt; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: deployment-evidence-${{ github.run_number }}
