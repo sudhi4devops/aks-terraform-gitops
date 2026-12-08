@@ -95,10 +95,10 @@ resource "azurerm_kubernetes_cluster" "this" {
     auto_scaling_enabled         = true
     min_count                    = 1
     max_count                    = 3
-    os_disk_type                 = "Ephemeral"
-    os_disk_size_gb              = 64
-    only_critical_addons_enabled = true
-    zones                        = ["1", "2", "3"]
+    os_disk_type                 = var.os_disk_type
+    os_disk_size_gb              = var.os_disk_type == "Ephemeral" ? 64 : 30
+    only_critical_addons_enabled = var.system_only_critical_addons
+    zones                        = var.zones
 
     upgrade_settings {
       max_surge = "33%"
@@ -156,7 +156,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "workload" {
   auto_scaling_enabled  = true
   min_count             = var.user_node_min
   max_count             = var.user_node_max
-  zones                 = ["1", "2", "3"]
+  zones                 = var.zones
   node_labels = {
     "workload" = "apps"
   }
@@ -209,7 +209,7 @@ resource "helm_release" "argocd_root_app" {
 
   set {
     name  = "environment"
-    value = var.environment
+    value = coalesce(var.gitops_environment, var.environment)
   }
 
   depends_on = [helm_release.argocd]

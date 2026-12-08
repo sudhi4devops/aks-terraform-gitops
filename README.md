@@ -63,6 +63,27 @@ GitHub Actions runs `fmt`, `validate`, **tflint** (with the azurerm ruleset), **
 push. A manual `workflow_dispatch` runs plan + apply for the chosen environment through a protected GitHub
 environment, authenticating with **OIDC**.
 
+## Live demo deployment (your own Azure subscription)
+
+`.github/workflows/demo-deploy.yml` deploys a **low-cost demo cluster** (2× B2ms, fits a free-trial quota),
+waits for Argo CD to sync the GitOps repo, **captures evidence**, keeps the cluster up so you can explore it in
+the portal, then **destroys everything**.
+
+1. **Once:** open [Azure Cloud Shell](https://shell.azure.com) (Bash) and run
+   ```bash
+   curl -sSL https://raw.githubusercontent.com/sudhi4devops/aks-terraform-gitops/main/scripts/bootstrap-azure-oidc.sh | bash
+   ```
+   It creates an OIDC trust for this repo (no secrets), role assignments and the Terraform state storage,
+   then prints four values.
+2. Add those as **repository variables**: Settings → Secrets and variables → Actions → Variables.
+3. **Actions → demo-deploy → Run workflow.** Pick the region (default `qatarcentral`) and how long to keep it up.
+
+Evidence produced by the run (kept 90 days, linkable):
+- the job summary: cluster config, nodes, Argo CD applications, Azure resources;
+- the `deployment-evidence` artifact: Terraform plan/apply logs, outputs, `az aks show`, pods, network policies.
+
+Typical cost: AKS Free tier control plane + 1–2 B-series nodes for about an hour, a few US dollars at most.
+
 ## Cost notes
 
 `dev` uses the Free control-plane tier and small node counts; `prod` switches to the **Standard (SLA)** tier

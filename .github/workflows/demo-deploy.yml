@@ -1,0 +1,147 @@
+# Real deployment to your Azure subscription, with evidence captured automatically.
+# Deploys the low-cost demo cluster, verifies it, records evidence, keeps it up for a while so you can
+# explore it in the Azure portal, then destroys everything so the bill stays near zero.
+name: demo-deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      location:
+        description: Azure region
+        default: qatarcentral
+        type: string
+      keep_minutes:
+        description: Minutes to keep the cluster running before teardown (for portal screenshots)
+        default: "30"
+        type: string
+      destroy:
+        description: Destroy everything at the end
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: demo-deploy
+  cancel-in-progress: false
+
+env:
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true"
+  TF_VAR_location: ${{ inputs.location }}
+
+jobs:
+  deploy-verify-destroy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    defaults:
+      run:
+        shell: bash   # -eo pipefail, so "terraform ... | tee" still fails the step on error
+        working-directory: terraform
+    steps:
+      - name: Check setup
+        working-directory: .
+        run: |
+          if [ -z "${{ vars.AZURE_CLIENT_ID }}" ] || [ -z "${{ vars.TFSTATE_STORAGE_ACCOUNT }}" ]; then
+            echo "::error::Run scripts/bootstrap-azure-oidc.sh in Azure Cloud Shell and add the repository variables first"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - name: terraform init (remote state in your storage account)
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=rg-tfstate" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="key=aks/demo.tfstate"
+
+      - name: terraform plan
+        run: |
+          mkdir -p ../evidence
+          terraform plan -input=false -var-file=env/demo.tfvars -out=tfplan -no-color | tee ../evidence/01-terraform-plan.txt
+
+      - name: terraform apply
+        id: apply
+        run: terraform apply -input=false -no-color tfplan | tee ../evidence/02-terraform-apply.txt
+
+      - name: Connect to the cluster
+        run: |
+          RG=$(terraform output -raw resource_group_name)
+          CLUSTER=$(terraform output -raw cluster_name)
+          echo "RG=$RG" >> "$GITHUB_ENV"
+          echo "CLUSTER=$CLUSTER" >> "$GITHUB_ENV"
+          az aks get-credentials -g "$RG" -n "$CLUSTER" --admin --overwrite-existing
+
+      - name: Wait for Argo CD to sync the GitOps repository
+        run: |
+          kubectl -n argocd rollout status deploy/argocd-server --timeout=10m
+          for i in $(seq 1 60); do
+            apps=$(kubectl -n argocd get applications --no-headers 2>/dev/null | wc -l)
+            synced=$(kubectl -n argocd get applications -o jsonpath='{range .items[*]}{.status.sync.status}{"\n"}{end}' 2>/dev/null | grep -c '^Synced$' || true)
+            echo "attempt $i: $synced/$apps applications synced"
+            [ "$apps" -gt 1 ] && [ "$synced" -eq "$apps" ] && break
+            sleep 20
+          done
+
+      - name: Capture evidence
+        if: always() && steps.apply.outcome == 'success'
+        run: |
+          E=../evidence
+          {
+            echo "Deployment run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "Commit: ${{ github.sha }}"
+            echo "Captured (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Subscription: ${ARM_SUBSCRIPTION_ID:0:8}…  Region: ${{ inputs.location }}"
+          } > $E/00-run-info.txt
+          terraform output -no-color > $E/03-terraform-outputs.txt
+          az aks show -g "$RG" -n "$CLUSTER" --query "{name:name, k8s:kubernetesVersion, sku:sku.tier, network:networkProfile.networkPlugin, mode:networkProfile.networkPluginMode, dataplane:networkProfile.networkDataplane, oidcIssuer:oidcIssuerProfile.enabled, workloadIdentity:securityProfile.workloadIdentity.enabled, azurePolicy:addonProfiles.azurepolicy.enabled, pools:agentPoolProfiles[].{name:name, size:vmSize, count:count, mode:mode}}" -o yaml > $E/04-aks-cluster.yaml
+          az resource list -g "$RG" --query "[].{type:type, name:name, location:location}" -o table > $E/05-azure-resources.txt
+          kubectl get nodes -o wide > $E/06-nodes.txt
+          kubectl -n argocd get applications -o wide > $E/07-argocd-applications.txt
+          kubectl get pods -A -o wide > $E/08-pods.txt
+          kubectl get networkpolicies -A > $E/09-network-policies.txt || true
+          {
+            echo "## Live deployment evidence"
+            echo
+            echo "Run [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) at $(date -u '+%Y-%m-%d %H:%M UTC'), region \`${{ inputs.location }}\`"
+            echo
+            echo '### Cluster'; echo '```yaml'; cat $E/04-aks-cluster.yaml; echo '```'
+            echo '### Nodes'; echo '```'; cat $E/06-nodes.txt; echo '```'
+            echo '### Argo CD applications'; echo '```'; cat $E/07-argocd-applications.txt; echo '```'
+            echo '### Azure resources'; echo '```'; cat $E/05-azure-resources.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deployment-evidence-${{ github.run_number }}
+          path: evidence/
+          retention-days: 90
+
+      - name: Cluster is live — explore it now
+        if: steps.apply.outcome == 'success'
+        run: |
+          echo "Cluster $CLUSTER in $RG stays up for ${{ inputs.keep_minutes }} minutes."
+          echo "Azure portal: Kubernetes services → $CLUSTER (Overview, Node pools, Workloads, Insights)."
+          echo "Cloud Shell:  az aks get-credentials -g $RG -n $CLUSTER --admin && kubectl get applications -n argocd"
+          sleep $(( ${{ inputs.keep_minutes }} * 60 ))
+
+      - name: terraform destroy
+        if: always() && inputs.destroy && steps.apply.outcome != 'skipped'
+        run: terraform destroy -input=false -auto-approve -no-color -var-file=env/demo.tfvars | tail -5
