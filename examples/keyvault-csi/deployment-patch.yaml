@@ -1,0 +1,24 @@
+# What the orders-api Deployment (k8s-argocd-gitops) needs to use the SecretProviderClass.
+# The pod already runs as ServiceAccount orders-api with the azure.workload.identity/use: "true" label.
+spec:
+  template:
+    spec:
+      containers:
+        - name: orders-api
+          env:
+            - name: DB_CONNECTION
+              valueFrom:
+                secretKeyRef:
+                  name: orders-api-kv
+                  key: DB_CONNECTION
+          volumeMounts:
+            - name: secrets-store
+              mountPath: /mnt/secrets-store   # one file per object, e.g. /mnt/secrets-store/orders-db-connection
+              readOnly: true
+      volumes:
+        - name: secrets-store
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: orders-api-kv
