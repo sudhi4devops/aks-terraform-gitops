@@ -40,7 +40,7 @@ flowchart TB
 | Upgrades | `automatic_upgrade_channel = patch`, node image auto-upgrade, **weekly maintenance window** | Patched without surprise downtime |
 | Identity | **Workload Identity** (OIDC issuer) + Entra ID **Azure RBAC** for kubectl | No secrets in pods; access via Entra groups |
 | Registry | ACR with **AcrPull** role for the kubelet identity, admin user disabled | No image pull secrets |
-| Secrets | Key Vault **CSI driver** with rotation | Secrets mounted from Key Vault |
+| Secrets | Key Vault (RBAC) + **CSI driver** with rotation, read through **workload identity** | Secrets mounted from Key Vault, no stored credential |
 | Governance | **Azure Policy** add-on | Enforce pod security baseline |
 | Observability | Container Insights → Log Analytics (MSI auth) | Logs/metrics without keys |
 | GitOps | Argo CD via Helm + **app-of-apps** root application | Cluster state = Git state, with self-heal and prune |
@@ -56,6 +56,43 @@ terraform apply tfplan
 $(terraform output -raw get_credentials)
 kubectl get applications -n argocd
 ```
+
+## Key Vault secrets in pods (workload identity)
+
+`terraform/workload-identity-example.tf` creates an application Key Vault (RBAC mode) and a user-assigned
+identity for orders-api that only holds **Key Vault Secrets User** on that vault. No password, client secret or
+certificate is stored anywhere:
+
+```mermaid
+sequenceDiagram
+  participant Pod as orders-api pod (SA orders-api)
+  participant CSI as Key Vault CSI driver
+  participant Entra as Entra ID
+  participant KV as Key Vault
+  Pod->>CSI: mount volume (SecretProviderClass orders-api-kv)
+  CSI->>Entra: projected SA token (issuer = AKS OIDC issuer)
+  Entra-->>CSI: access token for id-...-orders-api (federated credential match)
+  CSI->>KV: get secret orders-db-connection
+  KV-->>Pod: file /mnt/secrets-store/orders-db-connection (+ optional K8s Secret)
+```
+
+1. The **federated identity credential** trusts exactly `system:serviceaccount:orders-<env>:orders-api` from
+   this cluster's OIDC issuer.
+2. The ServiceAccount carries `azure.workload.identity/client-id` and the pod the
+   `azure.workload.identity/use: "true"` label (already in k8s-argocd-gitops), so the webhook injects the token.
+3. The CSI driver swaps that token for an Entra ID token and reads the secrets named in the SecretProviderClass,
+   re-reading them on rotation (`secret_rotation_enabled`).
+
+```bash
+cd terraform
+az keyvault secret set --vault-name "$(terraform output -raw key_vault_name)" \
+  --name orders-db-connection --value "<connection string>"
+export NAMESPACE=$(terraform output -raw orders_api_namespace) CLIENT_ID=$(terraform output -raw orders_api_client_id) \
+       KEY_VAULT_NAME=$(terraform output -raw key_vault_name) TENANT_ID=$(terraform output -raw tenant_id)
+envsubst < ../examples/keyvault-csi/secretproviderclass.yaml | kubectl apply -f -
+```
+
+Then mount it in the Deployment as shown in `examples/keyvault-csi/deployment-patch.yaml`.
 
 ## CI/CD
 
