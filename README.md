@@ -63,6 +63,25 @@ GitHub Actions runs `fmt`, `validate`, **tflint** (with the azurerm ruleset), **
 push. A manual `workflow_dispatch` runs plan + apply for the chosen environment through a protected GitHub
 environment, authenticating with **OIDC**.
 
+## Cost estimate on pull requests
+
+When a pull request changes the Terraform code, `.github/workflows/cost-estimate.yml` runs
+[Infracost](https://www.infracost.io) on the base branch and on the pull request, then comments the
+**monthly cost difference**. `infracost.yml` sets which environments are priced: `dev` and `prod`.
+
+**Setup (once):** create a free Infracost API key, then add it as a repository **secret** named
+`INFRACOST_API_KEY` (Settings → Secrets and variables → Actions → Secrets). Without the secret the job
+skips the estimate and still passes. It is always skipped for forks and Dependabot, which cannot read the secret.
+
+**Reading the comment:**
+
+- Look at the **difference** first. It is what merging would add to (or remove from) the monthly bill at list price.
+- Check `dev` and `prod` separately. The same change can cost far more in `prod`, which has larger VMs and more nodes.
+- An increase is not a failure. Ask whether it is expected and explained in the pull request.
+- No difference does not always mean free. Usage-based charges, such as Log Analytics ingestion and network
+  traffic, depend on real use and are not known from the code.
+- Both node pools autoscale, so the real bill moves with the node count. Treat the total as an estimate, not a ceiling.
+
 ## Live demo deployment (your own Azure subscription)
 
 `.github/workflows/demo-deploy.yml` deploys a **low-cost demo cluster** (2× B2ms, fits a free-trial quota),

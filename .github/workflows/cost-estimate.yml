@@ -1,0 +1,64 @@
+# Comment the monthly cost difference on pull requests that touch Terraform, using Infracost.
+# Runs only when the INFRACOST_API_KEY repository secret is set, and never fails a PR for lacking it.
+# Separate from terraform.yml because it needs the "closed" event and write access to pull requests.
+name: cost-estimate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - "terraform/**"
+      - infracost.yml
+      - .github/workflows/cost-estimate.yml
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: cost-estimate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  infracost:
+    # Forks and Dependabot do not receive repository secrets, so skip the whole job for them
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # The secrets context is not available in "if:", so turn it into a step output
+      - name: Check for the API key
+        id: key
+        env:
+          INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+        run: |
+          if [ -n "$INFRACOST_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::INFRACOST_API_KEY is not set, skipping the cost estimate"
+          fi
+
+      - name: Check out the pull request
+        if: steps.key.outputs.present == 'true' && github.event.action != 'closed'
+        uses: actions/checkout@v7
+        with:
+          path: head
+
+      - name: Check out the base branch
+        if: steps.key.outputs.present == 'true' && github.event.action != 'closed'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: base
+
+      # On "closed" this only records the PR as merged or closed in Infracost
+      - name: Comment the cost difference
+        if: steps.key.outputs.present == 'true'
+        uses: infracost/actions/diff@v5
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+          base-path: base
+          head-path: head

@@ -1,0 +1,18 @@
+# Environments priced by the cost-estimate workflow.
+# demo is left out: the demo-deploy workflow destroys it after each run, so a monthly figure would mislead.
+version: "0.3"
+
+projects:
+  - path: terraform
+    name: dev
+    type: terraform
+    terraform:
+      var_files:
+        - env/dev.tfvars # relative to path
+
+  - path: terraform
+    name: prod
+    type: terraform
+    terraform:
+      var_files:
+        - env/prod.tfvars
